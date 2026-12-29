@@ -9,7 +9,7 @@ use Pod::Usage;
 
 # updates
 # add the -o parameter. Facilitated by DeepSeek R1. 03/23/2025
-# fix the salvage mode of -try1. Short regions were neither cut nor timed since v1.2. Now they are, and all threads share them. Facilitated by Claude. 12/28/2026
+# fix the salvage mode of -try1. Short regions were neither cut nor timed since v1.1. Now they are, and all threads share them. Facilitated by Claude. 12/28/2026
 # mask tandem repeats in short regions, so that LTR elements within and beside them are found in time. 12/28/2026
 # time limits count CPU time, so that a busy machine does not discard more sequences. 12/28/2026
 
