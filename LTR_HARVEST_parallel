@@ -9,15 +9,22 @@ use Pod::Usage;
 
 # updates
 # add the -o parameter. Facilitated by DeepSeek R1. 03/23/2025
+# fix the salvage mode of -try1. Short regions were neither cut nor timed since v1.2. Now they are, and all threads share them. Facilitated by Claude. 12/28/2026
+# mask tandem repeats in short regions, so that LTR elements within and beside them are found in time. 12/28/2026
+# time limits count CPU time, so that a busy machine does not discard more sequences. 12/28/2026
 
-my $version = "v1.3";
+my $version = "v1.4";
 # customized parameters
 my $seq_path = ""; #specify the sequence file
 my $harvest_para = "-minlenltr 100 -maxlenltr 7000 -mintsd 4 -maxtsd 6 -motif TGCA -motifmis 1 -similar 85 -vic 10 -seed 20 -seqids yes"; #specify LTR_HARVEST parameters.
 my $size_of_each_piece = 5000000; #5 Mb per piece
 my $overlap_length = 100000; #100kb overlap between pieces
-my $timeout = 120; #set maximum time for a thread to run. After $timeout seconds, the child thread is killed.
+my $timeout = 120; #set maximum CPU time for a thread to run. After $timeout seconds, the child thread is killed.
 my $try1 = 1; #1, further split to 50 Kb regions if thread killed by timeout. 0, no further split.
+my $region_size = 50000; #size of the short regions in the second try
+my $region_overlap = 25000; #overlap of the short regions. Longer than the longest element of $harvest_para (15 Kb between the starts of the LTRs, the preset -maxdistltr of LTRharvest, + -maxlenltr = 22 Kb), so that each element is complete in at least one region
+my $region_timeout = 30; #set maximum CPU time for a short region. After $region_timeout seconds, the region is discarded.
+my $region_copy = 50; #mask words (with the length of -seed) that occur more than $region_copy times in a short region
 my $next = 0; #0, run LTRharvest. 1, only summarize results if the .harvest folder is retained.
 my $verbose = 0; #0, remove the .harvest folder after finished; 1, retain the folder for later use.
 my $threads = 4; #specify thread number to run LTR_HARVEST
@@ -43,12 +50,14 @@ Options:        -seq    [file]  Specify the sequence file.
                 -size   [int]   Specify the size you want to split the genome sequence.
                                 Please make it large enough to avoid spliting too many LTR elements. Default 5000000 (bp)
 		-overlap|-o        [int]   Specify the overlapping size for each split piece. Default 100000 (bp)
-                -time   [int]   Specify the maximum time to run a subregion (a thread).
+                -time   [int]   Specify the maximum CPU time to run a subregion (a thread).
                                 This helps to skip simple repeat regions that take a substantial of time to run. Default: 120 (seconds).
                                 Increase -time when -size increased.
                 -try1   [0|1]   If a region requires more time than the specified -time (timeout), decide:
                                         0, discard the entire region.
                                         1, further split to 50 Kb regions to salvage LTR candidates (default);
+                                           tandem repeats in these regions (20-bp words with more than 50 copies) are masked, and
+                                           each region has a maximum CPU time of 30 seconds. If it requires more, it is discarded.
                 -next           Only summarize the results for previous jobs without rerunning LTR_HARVEST (for -v).
                 -verbose|-v     Retain LTR_HARVEST outputs for each sequence piece.
                 -gt [file]      The path to the program GenomeTools (LTR_HARVEST included)
@@ -161,37 +170,82 @@ goto Next if $next == 1; #run the next step if all LTR_HARVEST processes are don
 chdir "$seq_file.harvest";
 `perl $cut ../$seq_clean -s -l $size_of_each_piece -o $overlap_length`;
 
+#mask the frequent words of a short region, which come from tandem repeats. Their exact matches take nearly all the time of LTR_HARVEST
+#The first and last bases of a masked stretch are kept (one less than a word), because they can be the target site of an LTR element
+sub mask_region {
+        my ($file) = @_;
+        my $word = $harvest_para =~ /-seed ([0-9]+)/ ? $1 : 30; #30, the preset -seed of LTRharvest
+        open IN, "<$file" or die $!;
+        my ($id, $seq) = <IN>;
+        close IN;
+        chomp $seq;
+        $seq = uc $seq;
+        my %copy;
+        $copy{substr($seq, $_, $word)}++ foreach 0..length($seq) - $word;
+        my @mask;
+        my $i = 0;
+        while ($i <= length($seq) - $word){
+                my $start = $i;
+                $i++ while $i <= length($seq) - $word and $copy{substr($seq, $i, $word)} > $region_copy;
+                if ($i > $start){ #the frequent words start at $start to $i - 1. Mask at least one base of each
+                        my ($from, $to) = ($start + $word - 1, $i - 1);
+                        $from = $to = int(($from + $to) / 2) if $from > $to;
+                        push @mask, [$from, $to - $from + 1];
+                        }
+                $i++;
+                }
+        substr($seq, $_->[0], $_->[1]) = "N" x $_->[1] foreach @mask;
+        open OUT, ">$file" or die $!;
+        print OUT "$id$seq\n";
+        close OUT;
+        }
+
 ##multi-threading using queue, create a worker module for parallel computation
-my $process_q=Thread::Queue->new();
+my $process_q;
 sub worker {
+        my ($limit) = @_;
+        $limit = "unlimited" if $limit eq 0;
+        my @killed;
         while (my $seq = $process_q -> dequeue()){
                 chomp $seq;
                 $seq =~ s/\s+//;
                 print localtime() ." CPU".threads -> self() -> tid().": running on $seq\n";
-                `timeout -s KILL ${timeout}s ${genometools}gt suffixerator -db $seq -indexname $seq -tis -suf -lcp -des -ssp -sds -dna 2>/dev/null`;
-                `timeout -s KILL ${timeout}s ${genometools}gt ltrharvest -index $seq $harvest_para > $seq.harvest.scn 2>/dev/null`;
-                 if ($? ne 0 and $try1 ne 0){
-                        print localtime() ." CPU".threads -> self() -> tid().": $seq timeout, process it with the salvage mode\n";
-                        my $in=`perl $script_path/LTR_HARVEST_parallel -seq $seq -size 50000 -time 30 -try1 0 -threads 1 -cut $cut -gt $genometools`;
-                        `mv $seq.harvest.combine.scn $seq.harvest.scn`;
-                        `rm -rf ./${seq}.harvest 2>/dev/null`; #remove?
-                        }
+                mask_region($seq) if $seq =~ /^regions\//;
+                #set the max CPU time for each step as $limit seconds. Running time would depend on other jobs on the machine
+                `ulimit -t $limit; ${genometools}gt suffixerator -db $seq -indexname $seq -tis -suf -lcp -des -ssp -sds -dna 2>/dev/null`;
+                `ulimit -t $limit; ${genometools}gt ltrharvest -index $seq $harvest_para > $seq.harvest.scn 2>/dev/null`;
+                push @killed, $seq if $? ne 0;
                 `rm $seq.des $seq.esq $seq.lcp $seq.llv $seq.md5 $seq.prj $seq.sds $seq.ssp $seq.suf 2>/dev/null`;
                 }
+        return @killed;
         }
 
-#insert seq names into the worker queue
+#run LTR_HARVEST on a list of sequences, each with a maximum CPU time. Return those that require more time
+sub run_harvest {
+        my ($limit, @list) = @_;
+        $process_q = Thread::Queue->new(@list);
+        $process_q -> end(); #stop adding items to the queue
+        threads -> create ( {'context' => 'list'}, \&worker, $limit ) for 1..$threads;
+        return map { $_ -> join() } threads -> list();
+        }
+
 open List, "<../$seq_clean.list" or die $!;
-$process_q -> enqueue (<List>);
-$process_q -> end(); #stop adding items to the queue
+my @killed = run_harvest($timeout, <List>);
 close List;
 
-#work and finish
-for (1..$threads){
-        threads -> create ( \&worker );
-        }
-foreach my $thr (threads -> list()){
-        $thr -> join();
+#salvage mode: split the killed pieces to short regions, which are shared by all threads
+if ($try1 ne 0 and @killed > 0){
+        `mkdir regions` unless -d "regions";
+        my @regions;
+        foreach my $seq (@killed){
+                print localtime() .": $seq timeout, process it with the salvage mode\n";
+                `cd regions && perl $cut ../$seq -s -l $region_size -o $region_overlap`;
+                open List, "<$seq.list" or die $!;
+                push @regions, map { "regions/$_" } <List>;
+                close List;
+                }
+        @killed = run_harvest($region_timeout, @regions);
+        print localtime() .": $_ timeout, discard this region\n" foreach @killed;
         }
 
 chdir "../";
@@ -217,14 +271,31 @@ print Out "#LTR_HARVEST_parallel -seq $seq_file -size $size_of_each_piece -time 
 # sim = similarity
 # seq-nr = sequence order\n";
 
-my %seen;  # Hash to track duplicate entries
-my $count = 1; #count repeats in gff
-
+# locate results of each piece, or those of its short regions
 open List, "<$seq_clean.list" or die $!;
+my @results; #result file, seq name, and start of the piece in the genome
 foreach my $seq (<List>){
         $seq =~ s/\s+//;
         my ($base, $order) = ($1, $2) if $seq =~ /(.*)_sub([0-9]+)$/;
         my $coord_adj = ($order - 1) * ($size_of_each_piece - $overlap_length);
+        if (open Regions, "<$seq_file.harvest/$seq.list"){
+                while (my $region = <Regions>){
+                        chomp $region;
+                        push @results, ["regions/$region", $base, $coord_adj];
+                        $coord_adj += $region_size - $region_overlap;
+                        }
+                close Regions;
+                } else {
+                push @results, [$seq, $base, $coord_adj];
+                }
+        }
+close List;
+
+my %seen;  # Hash to track duplicate entries
+my $count = 1; #count repeats in gff
+
+foreach (@results){
+        my ($seq, $base, $coord_adj) = @$_;
         next unless -e "$seq_file.harvest/$seq.harvest.scn";
         open Scn, "<$seq_file.harvest/$seq.harvest.scn" or die $!;
         my $len;
@@ -272,7 +343,6 @@ foreach my $seq (<List>){
         $count++;
         close Scn;
         }
-close List;
 close GFF;
 close Out;
 `rm -rf ./$seq_file.harvest` if $verbose eq 0;

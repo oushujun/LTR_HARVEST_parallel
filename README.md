@@ -16,12 +16,14 @@ This is a Perl wrapper for LTR_harvest modified from [LTR_FINDER_parallel](https
 		-size   [int]   Specify the size you want to split the genome sequence.
 				Please make it large enough to avoid spliting too many LTR elements. Default 5000000 (bp).  			 
 		-overlap|-o        [int]   Specify the overlapping size for each split piece. Default 100000 (bp)
-		-time   [int]   Specify the maximum time to run a subregion (a thread).
+		-time   [int]   Specify the maximum CPU time to run a subregion (a thread).
 				This helps to skip simple repeat regions that take a substantial of time to run. Default: 120 (seconds).
 				Increase -time when -size increased.  
 		-try1   [0|1]   If a region requires more time than the specified -time (timeout), decide:  
 					0, discard the entire region.
 					1, further split to 50 Kb regions to salvage LTR candidates (default);
+					   tandem repeats in these regions (20-bp words with more than 50 copies) are masked, and
+					   each region has a maximum CPU time of 30 seconds. If it requires more, it is discarded.
 		-next           Only summarize the results for previous jobs without rerunning LTR_HARVEST (for -v).
 		-verbose|-v     Retain LTR_HARVEST outputs for each sequence piece.
 		-threads|-t     [int]   Indicate how many CPU/threads you want to run LTR_HARVEST.
